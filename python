@@ -1,0 +1,627 @@
+# ============================================================
+# 冒险岛怀旧服自动挂机脚本 v7.7（持续扫描版）
+# 署名：天赐gg
+# ============================================================
+import sys, os, time, json, random, threading
+from pathlib import Path
+from dataclasses import dataclass
+from enum import Enum
+import cv2, numpy as np, mss
+from PIL import ImageGrab
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
+    QHBoxLayout, QFormLayout, QPushButton, QLabel, QTextEdit, QComboBox,
+    QSpinBox, QDoubleSpinBox, QCheckBox, QLineEdit, QTabWidget, QStatusBar)
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
+import ctypes
+from ctypes import wintypes
+
+user32 = ctypes.windll.user32
+
+VK_CODES = {'left':0x25,'up':0x26,'right':0x27,'down':0x28,'ctrl':0x11,'alt':0x12,'shift':0x10,
+    'a':0x41,'b':0x42,'c':0x43,'d':0x44,'e':0x45,'f':0x46,'g':0x47,'h':0x48,'i':0x49,'j':0x4A,
+    'k':0x4B,'l':0x4C,'m':0x4D,'n':0x4E,'o':0x4F,'p':0x50,'q':0x51,'r':0x52,'s':0x53,'t':0x54,
+    'u':0x55,'v':0x56,'w':0x57,'x':0x58,'y':0x59,'z':0x5A,'delete':0x2E,'insert':0x2D,
+    'pgup':0x21,'pgdown':0x22,'end':0x23,'home':0x24,'space':0x20,'enter':0x0D,'esc':0x1B,'tab':0x09,
+    'f1':0x70,'f2':0x71,'f3':0x72,'f4':0x73,'f5':0x74,'f6':0x75,'f7':0x76,'f8':0x77,'f9':0x78,
+    'f10':0x79,'f11':0x7A,'f12':0x7B,'0':0x30,'1':0x31,'2':0x32,'3':0x33,'4':0x34,
+    '5':0x35,'6':0x36,'7':0x37,'8':0x38,'9':0x39}
+
+SCAN_CODES = {'left':0x4B,'up':0x48,'right':0x4D,'down':0x50,'delete':0x53,'insert':0x52,
+    'pgup':0x49,'pageup':0x49,'pgdown':0x51,'pagedown':0x51,'end':0x4F,'home':0x47,
+    'ctrl':0x1D,'alt':0x38,'shift':0x2A,'a':0x1E,'b':0x30,'c':0x2E,'d':0x20,'e':0x12,
+    'f':0x21,'g':0x22,'h':0x23,'i':0x17,'j':0x24,'k':0x25,'l':0x26,'m':0x32,'n':0x31,'o':0x18,
+    'p':0x19,'q':0x10,'r':0x13,'s':0x1F,'t':0x14,'u':0x16,'v':0x2F,'w':0x11,'x':0x2D,'y':0x15,'z':0x2C,
+    'space':0x39,'enter':0x1C,'esc':0x01,'tab':0x0F,'f1':0x3B,'f2':0x3C,'f3':0x3D,'f4':0x3E,'f5':0x3F,
+    'f6':0x40,'f7':0x41,'f8':0x42,'f9':0x43,'f10':0x44,'f11':0x57,'f12':0x58,
+    '0':0x0B,'1':0x02,'2':0x03,'3':0x04,'4':0x05,'5':0x06,'6':0x07,'7':0x08,'8':0x09,'9':0x0A}
+
+EXTENDED_KEYS = {'left','up','right','down','delete','insert','pgup','pageup','pgdown','pagedown','end','home'}
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_EXTENDEDKEY = 0x0001
+
+class Win32Input:
+    @staticmethod
+    def key_down(key):
+        k=key.lower(); vk=VK_CODES.get(k,0)
+        if not vk: return
+        scan=SCAN_CODES.get(k,0)
+        if k in EXTENDED_KEYS: user32.keybd_event(vk,scan,KEYEVENTF_EXTENDEDKEY,0)
+        else: user32.keybd_event(vk,scan,0,0)
+    @staticmethod
+    def key_up(key):
+        k=key.lower(); vk=VK_CODES.get(k,0)
+        if not vk: return
+        scan=SCAN_CODES.get(k,0)
+        if k in EXTENDED_KEYS: user32.keybd_event(vk,scan,KEYEVENTF_EXTENDEDKEY|KEYEVENTF_KEYUP,0)
+        else: user32.keybd_event(vk,scan,KEYEVENTF_KEYUP,0)
+    @staticmethod
+    def press(key,duration=0.1):
+        Win32Input.key_down(key); time.sleep(duration); Win32Input.key_up(key)
+    @staticmethod
+    def set_foreground(hwnd):
+        try: user32.SetForegroundWindow(hwnd); time.sleep(0.1)
+        except: pass
+
+class RuntimeState(Enum):
+    OFFLINE="离线"; READY="就绪"; RUNNING="运行中"; PAUSED="已暂停"; ERROR="错误"
+
+@dataclass
+class WindowInfo:
+    hwnd:int; title:str; left:int; top:int; width:int; height:int
+
+DEFAULT_CONFIG = {
+    'keys':{'attack':'ctrl','jump':'alt','left':'left','right':'right','up':'up','down':'down',
+        'loot':'z','hp_potion':'delete','mp_potion':'insert','skill1':'x','skill2':'s'},
+    'attack':{'range_x':260,'attack_range':80,'range_y_down':40,'range_y_up':70,
+        'interval_min':0.2,'interval_max':0.4,'count_min':5,'count_max':10,
+        'face_monster':True,'turn_hold':0.3,'both_side_hysteresis':10,'cooldown':0.3},
+    'move':{'speed':0.15,'check_interval':0.15,'approach_speed':0.08,'max_move_time':8.0,'settle_delay':0.2},
+    'recognition':{'threshold':0.6,'scan_top':80,'scan_bottom':100,'scan_interval':0.3,'min_size':20,'nms_threshold':0.3},
+    'positioning':{'method':'nametag','nametag_threshold':0.55,'nametag_offset_y':38},
+    'hp_mp':{'enabled':True,'hp_region':[495,745,120,20],'mp_region':[650,745,100,20],
+        'hp_threshold':30,'mp_threshold':30,'check_interval':1.0,'potion_cooldown':2.0},
+    'aoe':{'enabled':True,'skill1_count':2,'skill2_count':5,'skill1_times':1,'skill2_times':1,'skill_interval':1.0},
+    'loot':{'after_kill':True,'hold_time':0.3},
+    'passive_pickup':{'enabled':True,'rate':4},
+    'watchdog':{'enabled':True,'last_attack_timeout':1800},
+    'patrol':{'enabled':True,'duration_min':2.0,'duration_max':5.0},
+    'game_window':{'title_keywords':'MapleStory,冒险岛怀旧服'}}
+
+class GameWindowDetector:
+    EXCLUDE=['自动挂机','挂机工具','辅助工具','companion','agent','控制台','豆包','系统设置']
+    def __init__(self): self._dpi=False
+    def _ensure_dpi(self):
+        if not self._dpi:
+            try: ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except:
+                try: user32.SetProcessDPIAware()
+                except: pass
+            self._dpi=True
+    def find_window(self,keywords_str):
+        self._ensure_dpi()
+        kws=[k.strip() for k in keywords_str.split(',') if k.strip()]
+        found=[]
+        def cb(hwnd,_):
+            if not user32.IsWindowVisible(hwnd): return True
+            l=user32.GetWindowTextLengthW(hwnd)
+            if l==0: return True
+            buf=ctypes.create_unicode_buffer(l+1)
+            user32.GetWindowTextW(hwnd,buf,l+1)
+            t=buf.value
+            if any(k in t for k in kws) and not any(e in t for e in self.EXCLUDE):
+                r=wintypes.RECT(); user32.GetClientRect(hwnd,ctypes.byref(r))
+                w=r.right-r.left; h=r.bottom-r.top
+                if w>200 and h>200:
+                    p=wintypes.POINT(0,0); user32.ClientToScreen(hwnd,ctypes.byref(p))
+                    found.append(WindowInfo(hwnd,t,p.x,p.y,w,h))
+            return True
+        WNDENUMPROC=ctypes.WINFUNCTYPE(ctypes.c_bool,wintypes.HWND,wintypes.LPARAM)
+        user32.EnumWindows(WNDENUMPROC(cb),0)
+        return found[0] if found else None
+
+class WindowCapture:
+    def __init__(self): self._sct=None; self._err=""
+    def get_last_error(self): return self._err
+    def capture(self,win):
+        if win is None: self._err="窗口为空"; return None
+        try:
+            if self._sct is None: self._sct=mss.mss()
+            m={'top':win.top,'left':win.left,'width':win.width,'height':win.height}
+            img=np.array(self._sct.grab(m))
+            return cv2.cvtColor(img,cv2.COLOR_BGRA2BGR)
+        except Exception as e:
+            self._err=f"mss失败:{e}"
+            try:
+                img=ImageGrab.grab(bbox=(win.left,win.top,win.left+win.width,win.top+win.height))
+                return cv2.cvtColor(np.array(img),cv2.COLOR_RGB2BGR)
+            except Exception as e2:
+                self._err=f"PIL也失败:{e2}"; return None
+
+class MapleBot:
+    def __init__(self,config,signals):
+        self.config=config; self.signals=signals; self.input=Win32Input()
+        self.detector=GameWindowDetector(); self.capture=WindowCapture()
+        self.game_window=None; self.templates=[]; self.nametag_templates=[]; self.nametag_ok=False
+        self.running=False; self.paused=False; self.stop_event=threading.Event()
+        self.kill_count=0; self.last_attack_time=0; self.last_pickup_time=0
+        self.last_hp_check=0; self.last_mp_check=0; self.last_direction=None; self.last_turn_time=0
+        self.hp_low_count=0; self.mp_low_count=0; self.state=RuntimeState.READY
+    def _log(self,m): self.signals.log.emit(m)
+    def _set_state(self,s): self.state=s; self.signals.state.emit(s.value)
+    def load_templates(self):
+        self.templates=[]
+        base=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
+        d=base/"monsters"
+        if not d.exists(): self._log(f"[!] 模板目录不存在:{d}"); return
+        for f in sorted(d.glob("*.png")):
+            img=cv2.imread(str(f),cv2.IMREAD_COLOR)
+            if img is not None: self.templates.append(img)
+        self._log(f"[i] 怪物模板:{len(self.templates)}个")
+    def load_nametag_templates(self):
+        self.nametag_templates=[]
+        base=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
+        d=base/"templates"/"nametag"
+        if not d.exists(): return
+        for f in sorted(d.glob("*.png")):
+            img=cv2.imread(str(f),cv2.IMREAD_COLOR)
+            if img is not None: self.nametag_templates.append(img)
+    def detect_game_window(self):
+        win=self.detector.find_window(self.config['game_window']['title_keywords'])
+        if win: self.game_window=win; self._log(f"[√] 找到窗口:{win.title}({win.width}x{win.height})"); return True
+        self._log("[×] 未找到游戏窗口"); self.game_window=None; return False
+    def capture_screen(self): return self.capture.capture(self.game_window)
+    def find_player_by_nametag(self,img):
+        if not self.nametag_templates: return None
+        h,w=img.shape[:2]; roi=img[int(h*0.1):int(h*0.7),:]
+        best_val=0; best_loc=None; tw=th=0
+        for tmpl in self.nametag_templates:
+            th2,tw2=tmpl.shape[:2]
+            if th2>roi.shape[0] or tw2>roi.shape[1]: continue
+            r=cv2.matchTemplate(roi,tmpl,cv2.TM_CCOEFF_NORMED)
+            _,mv,_,ml=cv2.minMaxLoc(r)
+            if mv>best_val: best_val=mv; best_loc=ml; tw=tw2; th=th2
+        if best_val>=self.config['positioning']['nametag_threshold'] and best_loc:
+            oy=self.config['positioning']['nametag_offset_y']
+            return (best_loc[0]+tw//2, best_loc[1]+th//2+int(h*0.1)+oy, best_val)
+        return None
+    def get_reference_x(self,img=None):
+        if self.nametag_ok and img is not None:
+            p=self.find_player_by_nametag(img)
+            if p: return p[0]
+        return self.game_window.width//2 if self.game_window else 640
+    def find_monsters(self,img):
+        if not self.templates: return []
+        h,w=img.shape[:2]; rec=self.config['recognition']
+        top=rec.get('scan_top',80); bottom=rec.get('scan_bottom',100)
+        roi=img[top:h-bottom,:]; threshold=rec['threshold']; min_size=rec['min_size']; nms=rec['nms_threshold']
+        dets=[]
+        for tmpl in self.templates:
+            th2,tw2=tmpl.shape[:2]
+            if th2>roi.shape[0] or tw2>roi.shape[1]: continue
+            r=cv2.matchTemplate(roi,tmpl,cv2.TM_CCOEFF_NORMED)
+            locs=np.where(r>=threshold)
+            for pt in zip(*locs[::-1]):
+                dets.append({'x':pt[0],'y':pt[1]+top,'w':tw2,'h':th2,'score':float(r[pt[1],pt[0]])})
+        if not dets: return []
+        dets.sort(key=lambda d:d['score'],reverse=True)
+        kept=[]
+        for d in dets:
+            if not any(abs(d['x']-k['x'])<max(d['w'],k['w'])*nms and abs(d['y']-k['y'])<max(d['h'],k['h'])*nms for k in kept):
+                kept.append(d)
+        return [(d['x']+d['w']//2,d['y']+d['h']//2,d['w'],d['h']) for d in kept if d['w']>=min_size and d['h']>=min_size]
+    def nearest_monster(self,monsters,ref_x):
+        return min(monsters,key=lambda m:abs(m[0]-ref_x)) if monsters else None
+    def check_hp_mp(self):
+        hpmp=self.config['hp_mp']
+        if not hpmp['enabled']: return
+        now=time.time(); img=None
+        if now-self.last_hp_check>=hpmp['check_interval']:
+            self.last_hp_check=now
+            if img is None: img=self.capture_screen()
+            if img is not None:
+                pct=self._read_bar(img,hpmp['hp_region'])
+                if pct is not None and pct<hpmp['hp_threshold']:
+                    self.hp_low_count+=1
+                    if self.hp_low_count>=2:
+                        if pct<15: self._log("[!] HP异常(<15%)，自动关闭"); hpmp['enabled']=False; return
+                        self.input.press(self.config['keys']['hp_potion'],0.05); self._log(f"[吃药] HP {pct:.0f}%"); self.hp_low_count=0
+                else: self.hp_low_count=0
+        if now-self.last_mp_check>=hpmp['check_interval']:
+            self.last_mp_check=now
+            if img is None: img=self.capture_screen()
+            if img is not None:
+                pct=self._read_bar(img,hpmp['mp_region'])
+                if pct is not None and pct<hpmp['mp_threshold']:
+                    self.mp_low_count+=1
+                    if self.mp_low_count>=2:
+                        if pct<15: self._log("[!] MP异常(<15%)，自动关闭"); hpmp['enabled']=False; return
+                        self.input.press(self.config['keys']['mp_potion'],0.05); self._log(f"[吃药] MP {pct:.0f}%"); self.mp_low_count=0
+                else: self.mp_low_count=0
+    def _read_bar(self,img,region):
+        x,y,w,h=region; ih,iw=img.shape[:2]
+        if y+h>ih or x+w>iw or y<0 or x<0: return None
+        bar=img[y:y+h,x:x+w]
+        if bar.size==0: return None
+        hsv=cv2.cvtColor(bar,cv2.COLOR_BGR2HSV)
+        mask=cv2.inRange(hsv,np.array([0,100,100]),np.array([10,255,255]))|cv2.inRange(hsv,np.array([170,100,100]),np.array([180,255,255]))|cv2.inRange(hsv,np.array([100,100,100]),np.array([130,255,255]))
+        t=mask.size
+        return (np.count_nonzero(mask)/t)*100 if t else None
+    def move_to(self,monster):
+        atk,mv,keys=self.config['attack'],self.config['move'],self.config['keys']
+        mc=0; held=False; cur=None
+        img=self.capture_screen()
+        if img is None: return False
+        rx=self.get_reference_x(img); ms=self.find_monsters(img)
+        tgt=self.nearest_monster(ms,rx) if ms else monster
+        dx=tgt[0]-rx; direction=keys['right'] if dx>0 else keys['left']
+        self._log(f"  [移动] 目标X={tgt[0]} 距={abs(dx):.0f}px")
+        try:
+            while True:
+                if self.stop_event.is_set(): return False
+                img=self.capture_screen()
+                if img is None: time.sleep(0.1); continue
+                rx=self.get_reference_x(img); ms=self.find_monsters(img)
+                tgt=self.nearest_monster(ms,rx) if ms else None
+                if tgt is None:
+                    if held: self.input.key_up(cur); held=False
+                    self.input.press(direction,0.1); mc+=1; time.sleep(0.05); continue
+                dx=tgt[0]-rx; dist=abs(dx)
+                if dist<=atk['range_x']:
+                    if held: self.input.key_up(cur); held=False
+                    self._log(f"  [移动] 到达！距={dist:.0f}px"); time.sleep(0.1); return True
+                nd=keys['right'] if dx>0 else keys['left']
+                if dist<=atk['range_x']*1.5:
+                    if held: self.input.key_up(cur); held=False
+                    self.input.press(nd,0.06); mc+=1
+                    if mc<=2 or mc%3==0: self._log(f"  [移动] 微调#{mc} 距={dist:.0f}px")
+                    time.sleep(0.05)
+                else:
+                    if not held or nd!=cur:
+                        if held: self.input.key_up(cur)
+                        self.input.key_down(nd); held=True; cur=nd
+                        if nd!=direction: self._log(f"  [移动] 换方向（距={dist:.0f}px）")
+                    mc+=1
+                    if mc<=2 or mc%5==0: self._log(f"  [移动] 长按#{mc} 距={dist:.0f}px")
+                    time.sleep(0.08)
+        finally:
+            if held and cur: self.input.key_up(cur)
+        return False
+    def face_monster(self,monster,ref_x=None):
+        if not self.config['attack']['face_monster']: return
+        keys=self.config['keys']; atk=self.config['attack']; now=time.time()
+        if ref_x is None: ref_x=self.get_reference_x()
+        dx=monster[0]-ref_x
+        if abs(dx)<=atk.get('both_side_hysteresis',10): return
+        td=keys['right'] if dx>0 else keys['left']
+        if self.last_direction and td!=self.last_direction and (now-self.last_turn_time)<atk['turn_hold']: return
+        self.input.press(td,0.015); self.last_direction=td; self.last_turn_time=now; time.sleep(0.02)
+    def attack_normal(self,monster):
+        atk=self.config['attack']; keys=self.config['keys']
+        if self.game_window: self.input.set_foreground(self.game_window.hwnd); time.sleep(0.05)
+        rx=self.get_reference_x(); dx=monster[0]-rx
+        if abs(dx)>atk.get('both_side_hysteresis',10):
+            self.input.press(keys['right'] if dx>0 else keys['left'],0.015); time.sleep(0.05)
+        for _ in range(random.randint(atk['count_min'],atk['count_max'])):
+            if self.stop_event.is_set(): return
+            self.input.press(keys['attack'],0.05); time.sleep(random.uniform(atk['interval_min'],atk['interval_max']))
+        self.kill_count+=1; self.signals.kills.emit(self.kill_count)
+    def attack_aoe(self,monsters):
+        aoe,keys=self.config['aoe'],self.config['keys']
+        if self.game_window: self.input.set_foreground(self.game_window.hwnd); time.sleep(0.05)
+        rx=self.get_reference_x(); near=self.nearest_monster(monsters,rx)
+        if near:
+            atk=self.config['attack']; dx=near[0]-rx
+            if abs(dx)>atk.get('both_side_hysteresis',10):
+                self.input.press(keys['right'] if dx>0 else keys['left'],0.015); time.sleep(0.05)
+        self._log(f"  [群攻X] 怪物数:{len(monsters)}")
+        for _ in range(aoe.get('skill1_times',1)):
+            if self.stop_event.is_set(): return
+            self.input.press(keys['skill1'],0.08); time.sleep(aoe.get('skill_interval',1.0))
+        time.sleep(0.5); self.kill_count+=len(monsters); self.signals.kills.emit(self.kill_count)
+    def loot(self):
+        if self.config['loot']['after_kill']: self.input.press(self.config['keys']['loot'],self.config['loot']['hold_time']); time.sleep(0.5)
+    def patrol(self):
+        pat=self.config['patrol']
+        if not pat['enabled']: time.sleep(1); return
+        keys=self.config['keys']; direction=random.choice([keys['left'],keys['right']])
+        self._log(f"  [巡逻] 向{'右' if direction==keys['right'] else '左'}（无限巡逻，遇怪即停）")
+        self.input.key_down(direction); last_x=None; last_t=time.time(); stuck=0
+        try:
+            while True:
+                if self.stop_event.is_set(): return
+                time.sleep(0.01); img=self.capture_screen()
+                if img is None: continue
+                ms=self.find_monsters(img)
+                if ms: self._log(f"  [巡逻中断] 发现怪物{len(ms)}只"); return
+                now=time.time()
+                if now-last_t>=0.5:
+                    last_t=now; rx=self.get_reference_x(img)
+                    if last_x is not None and abs(rx-last_x)<8:
+                        stuck+=1
+                        if stuck>=2:
+                            self.input.key_up(direction)
+                            direction=keys['right'] if direction==keys['left'] else keys['left']
+                            self._log(f"  [巡逻] 撞墙，转向→{'右' if direction==keys['right'] else '左'}")
+                            stuck=0; last_x=None; self.input.key_down(direction); continue
+                    else: stuck=0
+                    last_x=rx
+        finally: self.input.key_up(direction)
+    def loop(self):
+        self._log("\n"+"="*50); self._log("  自动挂机工具 v7.7"); self._log("  署名：天赐gg"); self._log("="*50)
+        if not self.detect_game_window(): self._set_state(RuntimeState.ERROR); self.running=False; return
+        self.input.set_foreground(self.game_window.hwnd)
+        self._log(f"  怪物模板:{len(self.templates)}个"); self._log(f"  攻击范围:左右{self.config['attack']['range_x']}px")
+        self._log(f"  转身保持:{self.config['attack']['turn_hold']}秒")
+        self._log(f"  HP/MP:{'开启' if self.config['hp_mp']['enabled'] else '关闭'}")
+        self._log("  F8=开始/暂停  F9=紧急停止"); self._log("="*50+"\n")
+        if not self.templates: self._log("[×] 没有怪物模板！"); self._set_state(RuntimeState.ERROR); self.running=False; return
+        self._log("[*] 5秒后启动...")
+        for i in range(5,0,-1):
+            if self.stop_event.is_set(): return
+            self._log(f"    {i}..."); time.sleep(1)
+        self.input.set_foreground(self.game_window.hwnd)
+        ti=self.capture_screen()
+        if ti is None: self._log(f"[×] 截图失败:{self.capture.get_last_error()}"); self._set_state(RuntimeState.ERROR); self.running=False; return
+        self._log(f"[√] 截图成功:{ti.shape[1]}x{ti.shape[0]}")
+        tp=self.find_player_by_nametag(ti)
+        if tp: self.nametag_ok=True; self._log(f"[√] 名字标签定位:({tp[0]},{tp[1]}) 置信度:{tp[2]:.2f}")
+        else: self.nametag_ok=False; self._log(f"[!] 名字标签失败，用窗口中心(宽{ti.shape[1]}px)")
+        self._set_state(RuntimeState.RUNNING); self._log("[√] 已启动！\n")
+        self.last_hp_check=self.last_mp_check=time.time(); self.last_attack_time=0; self.last_pickup_time=0
+        try:
+            while not self.stop_event.is_set():
+                if self.paused: self._set_state(RuntimeState.PAUSED); time.sleep(0.2); continue
+                if self.state!=RuntimeState.RUNNING: self._set_state(RuntimeState.RUNNING)
+                now=time.time()
+                wd=self.config.get('watchdog',{})
+                if wd.get('enabled',True) and self.last_attack_time>0 and now-self.last_attack_time>wd.get('last_attack_timeout',1800):
+                    self._log("[看门狗] 长时间未攻击，重新激活窗口")
+                    if self.game_window: self.input.set_foreground(self.game_window.hwnd)
+                    self.last_attack_time=now
+                img=self.capture_screen()
+                if img is None: self._log("[!] 截图失败，重检窗口"); self.detect_game_window()
+                    if self.game_window: self.input.set_foreground(self.game_window.hwnd)
+                    time.sleep(1); continue
+                ms=self.find_monsters(img); self.check_hp_mp()
+                if ms:
+                    cnt=len(ms); rx=self.get_reference_x(img); near=self.nearest_monster(ms,rx)
+                    if near:
+                        aoe=self.config['aoe']; use_aoe=aoe['enabled'] and cnt>=aoe.get('skill1_count',2)
+                        ac=self.config['attack']; dx=near[0]-rx; dist=abs(dx)
+                        dr=ac['range_x']; ar=ac.get('attack_range',80)
+                        in_det=dist<=dr; in_atk=dist<=ar
+                        pt="角色" if self.nametag_ok else "窗口中心"
+                        rt=f"(贴身{dist}px)" if in_atk else (f"(需靠近{dist}px)" if in_det else f"(需移动{dist}px)")
+                        self._log(f"[发现] 怪:{cnt} 距{pt}:{dist}px {rt} {'群攻(X)' if use_aoe else '单攻(Ctrl)'}")
+                        if in_atk:
+                            cd=ac.get('cooldown',0.3)
+                            if now-self.last_attack_time<cd: time.sleep(0.05); continue
+                            if use_aoe: self.attack_aoe(ms)
+                            else: self._log(f"[攻击] 第{self.kill_count+1}只"); self.attack_normal(near)
+                            self.last_attack_time=time.time()
+                        elif in_det:
+                            td=self.config['keys']['right'] if dx>0 else self.config['keys']['left']
+                            pd=0.10 if dist>ar*2 else (0.06 if dist>ar*1.3 else 0.03)
+                            self._log(f"  [靠近] 短按{pd:.2f}s {dist}px→{ar}px")
+                            self.input.press(td,pd); time.sleep(0.05)
+                        else:
+                            if self.move_to(near) and not self.stop_event.is_set():
+                                if use_aoe: self.attack_aoe(ms)
+                                else: self._log(f"[攻击] 第{self.kill_count+1}只"); self.attack_normal(near)
+                                self.last_attack_time=time.time()
+                else:
+                    pp=self.config.get('passive_pickup',{})
+                    if pp.get('enabled',True):
+                        pi=1.0/pp.get('rate',4)
+                        if now-self.last_pickup_time>=pi:
+                            self.input.press(self.config['keys']['loot'],0.05); self.last_pickup_time=now
+                    self.patrol()
+                time.sleep(0.01)
+        except Exception as e:
+            self._log(f"\n[×] 出错:{e}"); import traceback; self._log(traceback.format_exc()); self._set_state(RuntimeState.ERROR)
+        finally: self.running=False; self._set_state(RuntimeState.READY); self._log(f"\n[结束] 击杀约{self.kill_count}只")
+    def toggle(self):
+        if self.running:
+            self.paused=not self.paused
+            if self.paused: self._log("\n[⏸] 已暂停（F8继续）")
+            else: self._log("\n[▶] 继续运行"); 
+                if self.game_window: self.input.set_foreground(self.game_window.hwnd)
+        else: self.running=True; self.paused=False; self.stop_event.clear(); threading.Thread(target=self.loop,daemon=True).start()
+    def stop(self): self._log("\n[⏹] 紧急停止！"); self.paused=False; self.running=False; self.stop_event.set()
+
+class BotSignals(QThread):
+    log=pyqtSignal(str); status=pyqtSignal(str); kills=pyqtSignal(int); state=pyqtSignal(str)
+
+KEY_OPTIONS=['ctrl','alt','shift','space','enter','tab','esc','a','b','c','d','e','f','g','h','i','j','k','l','m',
+    'n','o','p','q','r','s','t','u','v','w','x','y','z','f1','f2','f3','f4','f5','f6','f7','f8','f9','f10','f11','f12',
+    'delete','insert','pgup','pgdown','end','home','0','1','2','3','4','5','6','7','8','9']
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__(); self.config=DEFAULT_CONFIG.copy(); self.signals=BotSignals()
+        self.bot=MapleBot(self.config,self.signals); self.key_inputs={}
+        self._init_ui(); self._connect_signals(); self.bot.load_templates(); self.bot.load_nametag_templates()
+        self._load_config(); self._register_hotkeys()
+    def _init_ui(self):
+        self.setWindowTitle("系统设置"); self.setMinimumSize(520,680)
+        c=QWidget(); self.setCentralWidget(c); lay=QVBoxLayout(c)
+        self.tabs=QTabWidget(); lay.addWidget(self.tabs)
+        self._create_keys_tab(); self._create_attack_tab(); self._create_hpmp_tab(); self._create_other_tab()
+        bl=QHBoxLayout()
+        self.btn_start=QPushButton("▶ 开始挂机 (F8)"); self.btn_stop=QPushButton("⏹ 紧急停止 (F9)")
+        self.btn_detect=QPushButton("🔍 检测游戏窗口"); self.btn_save=QPushButton("💾 保存配置")
+        for b in [self.btn_start,self.btn_stop,self.btn_detect,self.btn_save]: bl.addWidget(b)
+        lay.addLayout(bl)
+        self.log_text=QTextEdit(); self.log_text.setReadOnly(True); self.log_text.setMaximumHeight(180); lay.addWidget(self.log_text)
+        self.status_label=QLabel("状态: 就绪"); self.kill_label=QLabel("击杀: 0")
+        sb=QStatusBar(); self.setStatusBar(sb); sb.addWidget(self.status_label); sb.addPermanentWidget(self.kill_label)
+    def _create_keys_tab(self):
+        t=QWidget(); f=QFormLayout(t)
+        kl={'attack':'攻击键','jump':'跳跃键','loot':'捡取键','hp_potion':'喝红药键','mp_potion':'喝蓝药键','skill1':'群攻技能键','skill2':'技能2键'}
+        for k,label in kl.items():
+            cb=QComboBox(); cb.addItems(KEY_OPTIONS)
+            idx=cb.findText(self.config['keys'].get(k,'ctrl'))
+            if idx>=0: cb.setCurrentIndex(idx)
+            f.addRow(label,cb); self.key_inputs[k]=cb
+        for d,label in {'left':'左方向键','right':'右方向键','up':'上方向键','down':'下方向键'}.items():
+            le=QLineEdit("方向键(锁定)"); le.setReadOnly(True); le.setStyleSheet("background:#f0f0f0;color:#888;")
+            f.addRow(label,le); self.key_inputs[d]=le
+        self.tabs.addTab(t,"⌨ 键位")
+    def _create_attack_tab(self):
+        t=QWidget(); f=QFormLayout(t)
+        px=[str(i) for i in range(10,310,10)]
+        self.range_x=QComboBox(); self.range_x.addItems(px); self.range_x.setCurrentText("260")
+        self.attack_range=QComboBox(); self.attack_range.addItems(px); self.attack_range.setCurrentText("80")
+        self.range_y_down=QComboBox(); self.range_y_down.addItems(px); self.range_y_down.setCurrentText("40")
+        self.range_y_up=QComboBox(); self.range_y_up.addItems(px); self.range_y_up.setCurrentText("70")
+        self.attack_interval_min=QDoubleSpinBox(); self.attack_interval_min.setRange(0.05,2); self.attack_interval_min.setValue(0.2); self.attack_interval_min.setSingleStep(0.05)
+        self.attack_interval_max=QDoubleSpinBox(); self.attack_interval_max.setRange(0.1,3); self.attack_interval_max.setValue(0.4); self.attack_interval_max.setSingleStep(0.05)
+        self.attack_count_min=QSpinBox(); self.attack_count_min.setRange(1,30); self.attack_count_min.setValue(5)
+        self.attack_count_max=QSpinBox(); self.attack_count_max.setRange(1,50); self.attack_count_max.setValue(10)
+        self.turn_hold=QDoubleSpinBox(); self.turn_hold.setRange(0.1,2); self.turn_hold.setValue(0.3); self.turn_hold.setSingleStep(0.1)
+        self.face_monster=QCheckBox("攻击前面朝怪物"); self.face_monster.setChecked(True)
+        for label,w in [("怪物检测范围(px)",self.range_x),("贴身攻击距离(px)",self.attack_range),
+            ("向下攻击范围(px)",self.range_y_down),("向上攻击范围(px)",self.range_y_up),
+            ("攻击间隔最小(秒)",self.attack_interval_min),("攻击间隔最大(秒)",self.attack_interval_max),
+            ("每次攻击次数最小",self.attack_count_min),("每次攻击次数最大",self.attack_count_max),
+            ("转身保持时间(秒)",self.turn_hold),("",self.face_monster)]: f.addRow(label,w)
+        f.addRow("—— 群攻技能 ——",QLabel(""))
+        self.aoe_enabled=QCheckBox("启用群攻技能"); self.aoe_enabled.setChecked(True)
+        self.skill1_count=QSpinBox(); self.skill1_count.setRange(2,20); self.skill1_count.setValue(2)
+        self.skill2_count=QSpinBox(); self.skill2_count.setRange(2,30); self.skill2_count.setValue(5)
+        self.skill1_times=QSpinBox(); self.skill1_times.setRange(1,10); self.skill1_times.setValue(1)
+        self.skill2_times=QSpinBox(); self.skill2_times.setRange(1,10); self.skill2_times.setValue(1)
+        for label,w in [("",self.aoe_enabled),("群攻1触发(怪物数≥)",self.skill1_count),("群攻2触发(怪物数≥)",self.skill2_count),
+            ("群攻1释放次数",self.skill1_times),("群攻2释放次数",self.skill2_times)]: f.addRow(label,w)
+        self.tabs.addTab(t,"⚔ 攻击")
+    def _create_hpmp_tab(self):
+        t=QWidget(); f=QFormLayout(t)
+        self.hpmp_enabled=QCheckBox("启用HP/MP自动吃药"); self.hpmp_enabled.setChecked(True)
+        self.hp_threshold=QSpinBox(); self.hp_threshold.setRange(10,95); self.hp_threshold.setValue(30)
+        self.mp_threshold=QSpinBox(); self.mp_threshold.setRange(10,95); self.mp_threshold.setValue(30)
+        f.addRow("",self.hpmp_enabled); f.addRow("HP低于(%)加血",self.hp_threshold); f.addRow("MP低于(%)加蓝",self.mp_threshold)
+        info=QLabel("血条坐标已自动校准（1366×768分辨率）\n如检测异常会自动关闭，无需手动调整坐标。")
+        info.setWordWrap(True); info.setStyleSheet("color:#2d8cf0;font-size:11px;"); f.addRow(info)
+        self.tabs.addTab(t,"❤️ HP/MP")
+    def _create_other_tab(self):
+        t=QWidget(); f=QFormLayout(t)
+        f.addRow("—— 角色定位 ——",QLabel(""))
+        self.pos_method=QComboBox(); self.pos_method.addItems(["名字标签定位","窗口中心定位"])
+        self.nametag_threshold=QDoubleSpinBox(); self.nametag_threshold.setRange(0.3,0.95); self.nametag_threshold.setValue(0.55); self.nametag_threshold.setSingleStep(0.05)
+        self.nametag_offset=QSpinBox(); self.nametag_offset.setRange(0,100); self.nametag_offset.setValue(38)
+        f.addRow("定位方式",self.pos_method); f.addRow("名字匹配置信度",self.nametag_threshold); f.addRow("名字到角色偏移Y(px)",self.nametag_offset)
+        f.addRow("—— 识别与移动 ——",QLabel(""))
+        self.rec_threshold=QDoubleSpinBox(); self.rec_threshold.setRange(0.4,0.95); self.rec_threshold.setValue(0.6); self.rec_threshold.setSingleStep(0.05)
+        self.scan_interval=QDoubleSpinBox(); self.scan_interval.setRange(0.1,2); self.scan_interval.setValue(0.3); self.scan_interval.setSingleStep(0.1)
+        self.move_speed=QDoubleSpinBox(); self.move_speed.setRange(0.05,0.5); self.move_speed.setValue(0.15); self.move_speed.setSingleStep(0.01)
+        self.max_move_time=QDoubleSpinBox(); self.max_move_time.setRange(2,20); self.max_move_time.setValue(8.0); self.max_move_time.setSingleStep(0.5)
+        self.patrol_enabled=QCheckBox("无怪时自动巡逻"); self.patrol_enabled.setChecked(True)
+        self.loot_enabled=QCheckBox("击杀后自动捡取"); self.loot_enabled.setChecked(True)
+        self.window_keywords=QLineEdit("MapleStory,冒险岛怀旧服")
+        for label,w in [("怪物识别阈值",self.rec_threshold),("扫描间隔(秒)",self.scan_interval),("移动按键时长(秒)",self.move_speed),
+            ("最大移动时间(秒)",self.max_move_time),("",self.patrol_enabled),("",self.loot_enabled),("窗口标题关键词",self.window_keywords)]: f.addRow(label,w)
+        info=QLabel("v7.7：持续扫描版\n署名：天赐gg\n持续扫描无间隔、移动无时间限制、有怪即停即攻")
+        info.setWordWrap(True); info.setStyleSheet("color:#888;font-size:11px;"); f.addRow(info)
+        self.tabs.addTab(t,"🔍 其他")
+    def _connect_signals(self):
+        self.signals.log.connect(self._log); self.signals.status.connect(lambda s:self.status_label.setText(f"状态:{s}"))
+        self.signals.kills.connect(lambda n:self.kill_label.setText(f"击杀:{n}")); self.signals.state.connect(lambda s:self.status_label.setText(f"状态:{s}"))
+        self.btn_start.clicked.connect(self._on_start); self.btn_stop.clicked.connect(self._on_stop)
+        self.btn_detect.clicked.connect(self._on_detect); self.btn_save.clicked.connect(self.save_config)
+    def _register_hotkeys(self):
+        try: import keyboard; keyboard.on_press_key('f8',lambda _:self._on_start()); keyboard.on_press_key('f9',lambda _:self._on_stop())
+        except: pass
+    def _on_start(self): self._collect_config(); self.bot.toggle()
+    def _on_stop(self): self.bot.stop()
+    def _on_detect(self): self.bot.detect_game_window()
+    def _log(self,m): self.log_text.append(m); self.log_text.verticalScrollBar().setValue(self.log_text.verticalScrollBar().maximum())
+    def _collect_config(self):
+        for d in ['left','right','up','down']: self.config['keys'][d]=d
+        for k,inp in self.key_inputs.items():
+            if k in ('left','right','up','down'): continue
+            self.config['keys'][k]=inp.currentText().strip().lower() if isinstance(inp,QComboBox) else inp.text().strip().lower()
+        a=self.config['attack']
+        a['range_x']=int(self.range_x.currentText()); a['attack_range']=int(self.attack_range.currentText())
+        a['range_y_down']=int(self.range_y_down.currentText()); a['range_y_up']=int(self.range_y_up.currentText())
+        a['interval_min']=self.attack_interval_min.value(); a['interval_max']=self.attack_interval_max.value()
+        a['count_min']=self.attack_count_min.value(); a['count_max']=self.attack_count_max.value()
+        a['face_monster']=self.face_monster.isChecked(); a['turn_hold']=self.turn_hold.value()
+        p=self.config['positioning']; p['method']='nametag' if self.pos_method.currentIndex()==0 else 'center'
+        p['nametag_threshold']=self.nametag_threshold.value(); p['nametag_offset_y']=self.nametag_offset.value()
+        h=self.config['hp_mp']; h['enabled']=self.hpmp_enabled.isChecked()
+        h['hp_region']=[495,745,120,20]; h['mp_region']=[650,745,100,20]
+        h['hp_threshold']=self.hp_threshold.value(); h['mp_threshold']=self.mp_threshold.value()
+        ao=self.config['aoe']; ao['enabled']=self.aoe_enabled.isChecked()
+        ao['skill1_count']=self.skill1_count.value(); ao['skill2_count']=self.skill2_count.value()
+        ao['skill1_times']=self.skill1_times.value(); ao['skill2_times']=self.skill2_times.value()
+        r=self.config['recognition']; r['threshold']=self.rec_threshold.value(); r['scan_interval']=self.scan_interval.value()
+        m=self.config['move']; m['speed']=self.move_speed.value(); m['max_move_time']=self.max_move_time.value()
+        self.config['patrol']['enabled']=self.patrol_enabled.isChecked(); self.config['loot']['after_kill']=self.loot_enabled.isChecked()
+        self.config['game_window']['title_keywords']=self.window_keywords.text()
+    def _config_path(self):
+        base=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent
+        return base/"config.json"
+    def _load_config(self):
+        path=self._config_path()
+        if not path.exists(): self._log(f"[i] 配置文件不存在:{path.name}"); return
+        try:
+            with open(path,'r',encoding='utf-8') as f: cfg=json.load(f)
+            keys=cfg.get('keys',{})
+            for k,inp in self.key_inputs.items():
+                if k in ('left','right','up','down') or k not in keys: continue
+                if isinstance(inp,QComboBox): inp.setCurrentText(keys[k])
+                else: inp.setText(keys[k])
+            a=cfg.get('attack',{})
+            if 'range_x' in a: self.range_x.setCurrentText(str(a['range_x']))
+            if 'attack_range' in a: self.attack_range.setCurrentText(str(a['attack_range']))
+            if 'range_y_down' in a: self.range_y_down.setCurrentText(str(a['range_y_down']))
+            if 'range_y_up' in a: self.range_y_up.setCurrentText(str(a['range_y_up']))
+            if 'interval_min' in a: self.attack_interval_min.setValue(a['interval_min'])
+            if 'interval_max' in a: self.attack_interval_max.setValue(a['interval_max'])
+            if 'count_min' in a: self.attack_count_min.setValue(a['count_min'])
+            if 'count_max' in a: self.attack_count_max.setValue(a['count_max'])
+            if 'face_monster' in a: self.face_monster.setChecked(a['face_monster'])
+            if 'turn_hold' in a: self.turn_hold.setValue(a['turn_hold'])
+            p=cfg.get('positioning',{})
+            if 'method' in p: self.pos_method.setCurrentIndex(0 if p['method']=='nametag' else 1)
+            if 'nametag_threshold' in p: self.nametag_threshold.setValue(p['nametag_threshold'])
+            if 'nametag_offset_y' in p: self.nametag_offset.setValue(p['nametag_offset_y'])
+            h=cfg.get('hp_mp',{})
+            if 'enabled' in h: self.hpmp_enabled.setChecked(h['enabled'])
+            if 'hp_threshold' in h: self.hp_threshold.setValue(h['hp_threshold'])
+            if 'mp_threshold' in h: self.mp_threshold.setValue(h['mp_threshold'])
+            ao=cfg.get('aoe',{})
+            if 'enabled' in ao: self.aoe_enabled.setChecked(ao['enabled'])
+            if 'skill1_count' in ao: self.skill1_count.setValue(ao['skill1_count'])
+            if 'skill2_count' in ao: self.skill2_count.setValue(ao['skill2_count'])
+            if 'skill1_times' in ao: self.skill1_times.setValue(ao['skill1_times'])
+            if 'skill2_times' in ao: self.skill2_times.setValue(ao['skill2_times'])
+            r=cfg.get('recognition',{})
+            if 'threshold' in r: self.rec_threshold.setValue(r['threshold'])
+            if 'scan_interval' in r: self.scan_interval.setValue(r['scan_interval'])
+            m=cfg.get('move',{})
+            if 'speed' in m: self.move_speed.setValue(m['speed'])
+            if 'max_move_time' in m: self.max_move_time.setValue(m['max_move_time'])
+            if 'enabled' in cfg.get('patrol',{}): self.patrol_enabled.setChecked(cfg['patrol']['enabled'])
+            if 'after_kill' in cfg.get('loot',{}): self.loot_enabled.setChecked(cfg['loot']['after_kill'])
+            if 'title_keywords' in cfg.get('game_window',{}): self.window_keywords.setText(cfg['game_window']['title_keywords'])
+            self._collect_config()
+            fixed=[]
+            if self.config['attack']['range_x']<100: self.config['attack']['range_x']=260; self.range_x.setCurrentText("260"); fixed.append("攻击范围→260")
+            if self.config['keys']['skill1']!='x': self.config['keys']['skill1']='x'
+                if isinstance(self.key_inputs['skill1'],QComboBox): self.key_inputs['skill1'].setCurrentText('x')
+                else: self.key_inputs['skill1'].setText('x')
+                fixed.append("群攻键→X")
+            if fixed: self._log(f"[i] 自动修正:{', '.join(fixed)}")
+            self._log(f"[√] 配置已加载:{path.name}")
+        except Exception as e: self._log(f"[!] 配置加载失败:{e}")
+    def save_config(self):
+        self._collect_config(); path=self._config_path()
+        try:
+            with open(path,'w',encoding='utf-8') as f: json.dump(self.config,f,ensure_ascii=False,indent=2)
+            self._log(f"[√] 配置已保存:{path.name}")
+        except Exception as e: self._log(f"[!] 保存失败:{e}")
+    def closeEvent(self,e): self.bot.stop(); e.accept()
+
+if __name__=='__main__':
+    app=QApplication(sys.argv); app.setStyle('Fusion'); w=MainWindow(); w.show(); sys.exit(app.exec_())
